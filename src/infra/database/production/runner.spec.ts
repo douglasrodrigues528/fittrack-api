@@ -1,5 +1,10 @@
 import { sha256 } from './catalog';
-import { runProdCommand, type DbSession, type RunnerDeps } from './runner';
+import {
+  runProdCommand,
+  type DbSession,
+  type RunnerDeps,
+  type TlsSummary,
+} from './runner';
 import { GuardError } from './target';
 
 const HOST = 'ep-x.us-east-1.aws.neon.tech';
@@ -7,9 +12,20 @@ const NEON = `postgresql://app_user:s3gr3d0@${HOST}/neondb?sslmode=require&chann
 const KNOWN = ['M1', 'M2', 'M3'];
 const SCHEMA = ['users', 'workouts', 'workout_sessions', 'session_sets'];
 
+const VERIFIED_TLS: TlsSummary = {
+  protocol: 'TLSv1.3',
+  cipher: 'TLS_AES_256_GCM_SHA384',
+  verifiedConnections: 1,
+};
+
 interface FakeDb {
   database: string;
+  /** `pg_stat_ssl` do backend (diagnóstico). */
   ssl: boolean;
+  /** TLS verificado no socket do cliente; `null` = nenhuma conexão verificada. */
+  clientTls: TlsSummary | null;
+  /** Todas as consultas recebidas (leitura). */
+  queries: string[];
   tables: string[];
   applied: string[] | null;
   exercises: string[];
@@ -60,8 +76,10 @@ function fakeSession(db: FakeDb): DbSession {
     throw new Error(`consulta inesperada: ${sql}`);
   };
   return {
+    tls: () => db.clientTls,
     inspect: (fn) =>
       fn((sql) => {
+        db.queries.push(sql);
         if (/^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP)/i.test(sql)) {
           throw new Error('escrita numa transação somente leitura');
         }
@@ -124,6 +142,8 @@ function setup(overrides: Partial<RunnerDeps> = {}, db: Partial<FakeDb> = {}) {
   const state: FakeDb = {
     database: 'neondb',
     ssl: true,
+    clientTls: VERIFIED_TLS,
+    queries: [],
     tables: [],
     applied: null,
     exercises: [],
@@ -210,13 +230,53 @@ describe('db:prod:* (guarda dos comandos de produção)', () => {
     expect(connect).not.toHaveBeenCalled();
   });
 
-  it('conexão que não usa SSL de fato: aborta antes de qualquer escrita', async () => {
-    const { deps, state } = setup(
-      { argv: ['migrate', '--apply'] },
-      { ssl: false },
-    );
-    await expect(runProdCommand(deps)).rejects.toThrow(/não está usando SSL/);
-    expect(state.writes).toEqual([]);
+  describe('TLS do cliente', () => {
+    it('sem TLS verificado no cliente: aborta antes de consultas, migrations e escrita', async () => {
+      const { deps, state, prompts } = setup(
+        { argv: ['migrate', '--apply'] },
+        { clientTls: null },
+      );
+      await expect(runProdCommand(deps)).rejects.toThrow(
+        /Nenhuma conexão com TLS verificado/,
+      );
+      expect(state.queries).toEqual([]);
+      expect(state.writes).toEqual([]);
+      expect(state.applied).toBeNull();
+      expect(prompts).toEqual([]);
+    });
+
+    it('catálogo sem TLS verificado: aborta sem escrever', async () => {
+      const { deps, state } = setup(
+        { argv: ['catalog', '--apply'] },
+        { clientTls: null, tables: ['migrations', ...SCHEMA], applied: KNOWN },
+      );
+      await expect(runProdCommand(deps)).rejects.toThrow(
+        /Nenhuma conexão com TLS verificado/,
+      );
+      expect(state.writes).toEqual([]);
+      expect(state.exercises).toEqual([]);
+    });
+
+    it('pg_stat_ssl = false com socket TLS aprovado: não bloqueia e aparece só como diagnóstico', async () => {
+      const { deps, state, lines } = setup({}, { ssl: false });
+      await runProdCommand(deps);
+      const output = lines.join('\n');
+      expect(output).toContain(
+        'TLS do cliente: verificado · TLSv1.3 · TLS_AES_256_GCM_SHA384 · certificado e hostname validados',
+      );
+      expect(output).toContain('pg_stat_ssl (diagnóstico do backend): não');
+      expect(output).toContain('Simulação concluída');
+      expect(state.writes).toEqual([]);
+    });
+
+    it('pg_stat_ssl = false com socket aprovado e --apply: aplica normalmente', async () => {
+      const { deps, state } = setup(
+        { argv: ['migrate', '--apply'] },
+        { ssl: false },
+      );
+      await runProdCommand(deps);
+      expect(state.writes).toEqual(['migrations']);
+    });
   });
 
   it('dry-run é o padrão: mostra o destino sem a senha e não grava nada', async () => {
