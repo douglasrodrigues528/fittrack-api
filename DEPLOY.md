@@ -42,14 +42,16 @@ Segredos nunca vão para arquivos, commits, chats ou prints. No terminal, a `DAT
 
 ## 3. Neon
 
-1. Entre com o GitHub e crie o projeto `fittrack`: Postgres 17, região **AWS US East (N. Virginia) — us-east-1**. Banco padrão `neondb`, papel `neondb_owner`.
+1. Entre com o GitHub e crie o projeto `fittrack`: PostgreSQL 18, região **AWS US East (N. Virginia) — us-east-1**. Banco padrão `neondb`, papel `neondb_owner`.
 2. Compute: deixe o máximo de autoscaling baixo (0,25–0,5 CU) para poupar a cota. A suspensão por inatividade (5 min) é automática.
 3. Em **Connect**, copie a connection string **direta** (host sem `-pooler`). Ela vem com `sslmode=require&channel_binding=require`.
 4. SSL, como a API trata a string:
    - os parâmetros de SSL saem da URL e viram opções explícitas: **o certificado do servidor é sempre validado** (`rejectUnauthorized: true`). O Neon usa certificado de autoridade pública, aceito pelo Node;
    - `sslmode=no-verify` e `uselibpqcompat` são recusados (desligariam a validação);
    - `channel_binding=require` liga o channel binding do SCRAM na biblioteca `pg` (`enableChannelBinding`). Observação: a `pg` usa o channel binding quando o servidor o oferece, mas não recusa sozinha um servidor que não ofereça; o SSL validado continua obrigatório de qualquer forma.
-5. O primeiro contato com o banco é a **simulação** da seção 4.2: só leitura, numa transação `READ ONLY`, e confirma conexão, SSL ativo, versão e banco vazio.
+5. O primeiro contato com o banco é a **simulação** da seção 4.2: só leitura, numa transação `READ ONLY`, e confirma conexão, TLS verificado no cliente, versão e banco vazio.
+6. Como o TLS é comprovado: no **socket do cliente** (Node.js), em toda conexão aberta pelos comandos `db:prod:*` (inclusive as das migrations), antes de qualquer consulta. Exige socket criptografado, certificado validado pela cadeia de confiança, certificado válido para o host da URL e TLS 1.2 ou 1.3; se algo falhar, a conexão é encerrada e o comando para.
+   - `pg_stat_ssl` aparece só como **diagnóstico** e não aprova nem reprova nada. No Neon ele pode mostrar `não` mesmo com o cliente em TLS. A explicação provável, **ainda não confirmada em documentação**, é que o TLS do cliente termina no proxy do Neon e `pg_stat_ssl` descreve a conexão proxy → compute.
 
 ## 4. Banco de produção: migrations e catálogo
 
@@ -59,7 +61,7 @@ O Render gratuito não tem comando de pré-deploy nem shell: estes passos rodam 
 - recusam host local, o host do `.env` e o banco de desenvolvimento;
 - mostram host, porta, banco e usuário, **nunca a senha**;
 - exigem `CONFIRM_DB_HOST` idêntico ao host da URL e SSL obrigatório fora do ensaio local;
-- conferem que a conexão está mesmo com SSL (`pg_stat_ssl`) e o estado do banco; estado desconhecido ou inconsistente aborta;
+- conferem o TLS no socket do cliente em cada conexão (seção 3, item 6) e o estado do banco; TLS reprovado, estado desconhecido ou inconsistente aborta;
 - **simulam por padrão** (`--dry-run`); só gravam com `--apply` **e** a palavra `APLICAR` digitada.
 
 ### 4.1 Preparar o terminal (PowerShell)
@@ -75,14 +77,24 @@ $env:CONFIRM_DB_HOST = '<host do Neon, ex.: ep-xxxx.us-east-1.aws.neon.tech>'
 
 ### 4.2 Sequência
 
+> **Windows PowerShell 5.1: use `npm.cmd` para passar `--apply`.** No PowerShell, `npm` chama o script `npm.ps1`, e o PowerShell remove o `--` antes de o npm recebê-lo: com `npm run db:prod:migrate -- --apply`, o `--apply` não chega à CLI e o comando roda em **simulação**. `npm.cmd` não tem esse problema. Em bash, zsh (Linux/macOS) ou no Prompt de Comando (cmd), `npm run … -- --apply` funciona normalmente.
+>
+> **Antes de digitar `APLICAR`, confira obrigatoriamente na saída:**
+> 1. a linha do npm contém `--apply` (ex.: `> node dist/infra/database/production/cli.js migrate --apply`);
+> 2. `Modo: APLICAÇÃO (grava no banco)`;
+> 3. o destino correto: `Destino: host=<host do Neon> porta=5432 banco=neondb usuário=neondb_owner`;
+> 4. `TLS do cliente: verificado · … · certificado e hostname validados`.
+>
+> Se qualquer item não conferir, não digite `APLICAR` (qualquer outra resposta cancela sem gravar). Se o modo for `SIMULAÇÃO`, o comando nem pede a confirmação e nada é gravado.
+
 1. **Teste de leitura** (nada é gravado): `npm run db:prod:migrate`
-   Esperado: destino correto, `SSL ativo: sim`, `Tabelas: (nenhuma)`, 3 migrations pendentes.
+   Esperado: destino correto, `TLS do cliente: verificado · TLSv1.3 · … · certificado e hostname validados`, `Tabelas: (nenhuma)`, 3 migrations pendentes. A linha `pg_stat_ssl (diagnóstico do backend)` pode dizer `não`: é só informação (seção 3, item 6).
 2. **Branch de segurança** no painel do Neon (Branches → Create branch, ex.: `antes-migrations`).
-3. **Migrations**: `npm run db:prod:migrate -- --apply` e digite `APLICAR`.
+3. **Migrations**: `npm.cmd run db:prod:migrate -- --apply` (PowerShell; em bash/zsh/cmd: `npm run db:prod:migrate -- --apply`). Faça as conferências acima e digite `APLICAR`.
    As 3 migrations rodam numa única transação. Esperado: `Migrations aplicadas: JourneyAndSessions…, CascadeWorkoutsOnUserDelete…, AddUserTokenVersion…`. Repetir a simulação deve dizer `Nada a aplicar`.
 4. **Catálogo (simulação)**: `npm run db:prod:catalog`
    Esperado: `Catálogo: 873 exercícios · SHA-256 23d10d10…983a (confere)` e `Plano: 873 a inserir`.
-5. **Catálogo**: `npm run db:prod:catalog -- --apply` e digite `APLICAR`. Esperado: `Catálogo importado: 873 exercícios.`
+5. **Catálogo**: `npm.cmd run db:prod:catalog -- --apply` (PowerShell; em bash/zsh/cmd: `npm run db:prod:catalog -- --apply`). Faça as conferências acima (a linha do npm deve mostrar `catalog --apply`) e digite `APLICAR`. Esperado: `Catálogo importado: 873 exercícios.`
 6. Feche o terminal (ou `Remove-Item Env:DATABASE_URL, Env:CONFIRM_DB_HOST`).
 
 ### 4.3 Catálogo: arquivo validado
