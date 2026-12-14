@@ -2,15 +2,10 @@ import 'reflect-metadata';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { DataSource, type QueryRunner } from 'typeorm';
 
-import {
-  typeOrmConnectionOptions,
-  type ResolvedConnection,
-} from '../connection-options';
-import { KNOWN_MIGRATIONS, KNOWN_MIGRATION_NAMES } from './known-migrations';
-import { MIGRATIONS_TABLE } from './migration-state';
-import { runProdCommand, type DbSession, type Query } from './runner';
+import { KNOWN_MIGRATION_NAMES } from './known-migrations';
+import { runProdCommand } from './runner';
+import { openSession } from './session';
 import { GuardError, devIdentityFromDotEnv } from './target';
 
 /*
@@ -26,52 +21,6 @@ function readDotEnv(): string | null {
   } catch {
     return null;
   }
-}
-
-async function connect(connection: ResolvedConnection): Promise<DbSession> {
-  const options = typeOrmConnectionOptions(connection);
-  const dataSource = new DataSource({
-    type: 'postgres',
-    ...options,
-    extra: { ...options.extra, max: 2, connectionTimeoutMillis: 20_000 },
-    entities: [],
-    migrations: KNOWN_MIGRATIONS,
-    migrationsTableName: MIGRATIONS_TABLE,
-    synchronize: false,
-    logging: false,
-  });
-  await dataSource.initialize();
-
-  const withRunner = async <T>(
-    begin: string,
-    fn: (query: Query) => Promise<T>,
-  ): Promise<T> => {
-    const runner: QueryRunner = dataSource.createQueryRunner();
-    await runner.connect();
-    try {
-      await runner.query(begin);
-      const result = await fn(
-        (sql, params) => runner.query(sql, params) as Promise<any[]>,
-      );
-      await runner.query('COMMIT');
-      return result;
-    } catch (error) {
-      await runner.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      await runner.release();
-    }
-  };
-
-  return {
-    inspect: (fn) => withRunner('BEGIN TRANSACTION READ ONLY', fn),
-    write: (fn) => withRunner('BEGIN', fn),
-    async runMigrations() {
-      const executed = await dataSource.runMigrations({ transaction: 'all' });
-      return executed.map((migration) => migration.name);
-    },
-    close: () => dataSource.destroy(),
-  };
 }
 
 async function prompt(question: string): Promise<string> {
@@ -91,7 +40,7 @@ runProdCommand({
   devIdentity: devIdentityFromDotEnv(readDotEnv()),
   knownMigrations: KNOWN_MIGRATION_NAMES,
   readFile: (path) => readFileSync(resolve(process.cwd(), path)),
-  connect,
+  connect: (connection) => openSession(connection),
   prompt,
   log: (line) => console.log(line),
 })

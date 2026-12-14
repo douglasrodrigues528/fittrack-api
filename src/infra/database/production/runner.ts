@@ -28,11 +28,23 @@ import {
   type DbTarget,
   type DevIdentity,
 } from './target';
+import type { TlsInfo } from './tls-guard';
 
 export type Query = (sql: string, params?: unknown[]) => Promise<any[]>;
 
+/** TLS verificado no socket do cliente (tls-guard.ts). */
+export interface TlsSummary extends TlsInfo {
+  /** Quantas conexões do pool passaram pela verificação até agora. */
+  verifiedConnections: number;
+}
+
 /** Conexão usada pelos comandos. `inspect` roda numa transação SOMENTE LEITURA. */
 export interface DbSession {
+  /**
+   * TLS aprovado no socket do cliente, ou `null` se nenhuma conexão foi verificada (só é
+   * aceitável no ensaio local sem SSL). Com SSL exigido, toda conexão é verificada ao abrir.
+   */
+  tls(): TlsSummary | null;
   inspect<T>(fn: (query: Query) => Promise<T>): Promise<T>;
   /** Aplica as migrations pendentes numa única transação; devolve os nomes aplicados. */
   runMigrations(): Promise<string[]>;
@@ -90,6 +102,7 @@ export function parseArgs(argv: string[]): Options {
 interface ServerInfo {
   database: string;
   user: string;
+  /** `pg_stat_ssl` do backend: só diagnóstico, nunca decide o TLS do cliente. */
   ssl: boolean;
   version: string;
 }
@@ -209,19 +222,29 @@ export async function runProdCommand(deps: RunnerDeps): Promise<void> {
 
   const session = await deps.connect(connection);
   try {
+    // O TLS é provado no socket do cliente (cada conexão é verificada ao abrir).
+    const tls = session.tls();
+    if (connection.sslRequired && !tls) {
+      throw new GuardError(
+        'Nenhuma conexão com TLS verificado no cliente. Comando interrompido antes de qualquer consulta.',
+      );
+    }
+    log(
+      tls
+        ? `TLS do cliente: verificado · ${tls.protocol} · ${tls.cipher} · certificado e hostname validados`
+        : 'TLS do cliente: não usado (ensaio local sem SSL)',
+    );
+
     const before = await readState(session, deps.knownMigrations);
     if (before.info.database !== target.database) {
       throw new GuardError(
         `Conectado ao banco ${before.info.database}, mas o destino era ${target.database}.`,
       );
     }
-    if (connection.sslRequired && !before.info.ssl) {
-      throw new GuardError(
-        'A conexão não está usando SSL. Comando interrompido.',
-      );
-    }
+    // pg_stat_ssl descreve a conexão que chega ao backend; atrás de um proxy ela pode não ser
+    // a do cliente. Fica só como informação, sem aprovar nem reprovar nada.
     log(
-      `Servidor: ${before.info.version.split(',')[0]} · SSL ativo: ${before.info.ssl ? 'sim' : 'não'}`,
+      `Servidor: ${before.info.version.split(',')[0]} · pg_stat_ssl (diagnóstico do backend): ${before.info.ssl ? 'sim' : 'não'}`,
     );
     log(
       `Tabelas: ${before.tables.length ? before.tables.join(', ') : '(nenhuma)'}`,
