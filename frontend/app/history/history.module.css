@@ -88,3 +88,20 @@
   background: #e5eceb;
   color: #245f56;
 }
+
+.convertCard {
+  padding: 14px;
+  border-left: 4px solid #2f7d6f;
+}
+
+.convertCard p {
+  margin: 6px 0 0;
+  color: #3b4a54;
+}
+
+.convertActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}

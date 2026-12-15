@@ -4,6 +4,8 @@ import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { catalogHrefForSession } from '../../lib/catalog-return';
+import { recordFinishedSession } from '../../lib/session-to-routine';
+import { routineSourceStores } from '../../lib/use-routine-source';
 import { editLive, liveStore, useLiveSession, useNow } from '../../lib/use-live-session';
 import {
   adoptServerSession,
@@ -319,7 +321,9 @@ export default function TrainPage() {
     // Só apaga o treino do aparelho depois que a API confirmou.
     const result = await finishLiveSession();
     setSaving(false);
-    if (result.ok) router.replace('/history?concluido=1');
+    // Treino livre (origem conhecida aqui): o histórico oferece transformá-lo em rotina.
+    // Nada é criado automaticamente.
+    if (result.ok) router.replace(recordFinishedSession(routineSourceStores, result.id, current.origin));
     else setMessage(result.message);
   }
 
