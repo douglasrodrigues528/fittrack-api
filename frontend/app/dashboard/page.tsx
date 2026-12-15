@@ -17,6 +17,7 @@ import StartChoices from '../../components/StartChoices';
 import TrainingCalendar from '../../components/TrainingCalendar';
 import ui from '../../components/ui.module.css';
 import { api } from '../../services/api';
+import { catalogHrefForRoutine } from '../../lib/catalog-return';
 import { liveStore, useLiveSession } from '../../lib/use-live-session';
 import { beginLiveSession } from '../../lib/session-sync';
 import { startRoutineSession } from '../../lib/start-routine';
@@ -990,7 +991,10 @@ export default function DashboardPage() {
                 Escolha no catálogo (com imagens e instruções) ou digite um exercício próprio.
               </p>
 
-              <Link href="/exercises" className={cx(ui.btn, ui.btnPrimary, styles.catalogBtn)}>
+              <Link
+                href={catalogHrefForRoutine(draft.editingId)}
+                className={cx(ui.btn, ui.btnPrimary, styles.catalogBtn)}
+              >
                 📚 Escolher do catálogo
               </Link>
 
