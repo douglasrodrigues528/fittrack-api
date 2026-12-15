@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { catalogHrefForSession } from '../../lib/catalog-return';
 import { editLive, liveStore, useLiveSession, useNow } from '../../lib/use-live-session';
 import {
   adoptServerSession,
@@ -594,7 +595,7 @@ export default function TrainPage() {
             Procure no catálogo (com imagens e instruções) ou digite o nome abaixo. Depois registre peso e repetições
             de cada série.
           </p>
-          <Link href="/exercises?destino=treino" className={styles.primary}>
+          <Link href={catalogHrefForSession(session.localId)} className={styles.primary}>
             📚 Escolher exercícios no catálogo
           </Link>
         </div>
@@ -698,7 +699,7 @@ export default function TrainPage() {
       <section className={styles.card}>
         <h2>Adicionar exercício</h2>
         {session.exercises.length > 0 && (
-          <Link href="/exercises?destino=treino" className={styles.primary}>
+          <Link href={catalogHrefForSession(session.localId)} className={styles.primary}>
             📚 Buscar no catálogo
           </Link>
         )}

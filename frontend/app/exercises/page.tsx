@@ -1,18 +1,34 @@
 'use client';
 
-import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { cx } from '../../components/cx';
 import ui from '../../components/ui.module.css';
 import { api } from '../../services/api';
+import {
+  NAVIGATION_HOLD_MS,
+  addExerciseToDraft,
+  addExerciseToSession,
+  contextMessage,
+  createClickGuard,
+  handleAddClick,
+  originAfterFreeStart,
+  originParams,
+  resolveOrigin,
+  resolveTarget,
+  type AddOutcome,
+  type CatalogOrigin,
+  type CatalogTarget,
+  type OriginOverride,
+} from '../../lib/catalog-return';
 import { LEVEL_OPTIONS, catalogLabel, sortByLabel } from '../../lib/catalog-labels';
 import { progressPath } from '../../lib/exercise-progress';
-import { addCatalogExerciseToSession, countInSession, startEmptySession } from '../../lib/session';
+import { countInSession, startEmptySession } from '../../lib/session';
 import { beginLiveSession } from '../../lib/session-sync';
 import { editLive, liveStore, useLiveSession } from '../../lib/use-live-session';
 import { draftStore, makeUid, TOKEN_KEY, useWorkoutDraft } from '../../lib/use-workout-draft';
-import { addCatalogExercise, countOccurrences, isDraftEmpty } from '../../lib/workout-draft';
+import { countOccurrences, isDraftEmpty } from '../../lib/workout-draft';
 import styles from './exercises.module.css';
 
 type Exercise = {
@@ -78,15 +94,18 @@ function requestParams(page: number, filters: ExerciseFilters): Record<string, s
   return params;
 }
 
-/** Endereço do catálogo para esta busca (`destino` indica para onde vão os exercícios escolhidos). */
-function catalogUrl(page: number, filters: ExerciseFilters, destino: string | null): string {
+/**
+ * Endereço do catálogo para esta busca. Mantém o contexto de origem (`destino`, `rotina`,
+ * `sessao`) para a busca, os filtros, a paginação e a volta da evolução não perderem o retorno.
+ */
+function catalogUrl(page: number, filters: ExerciseFilters, origin: CatalogOrigin): string {
   const params = new URLSearchParams();
   for (const key of FILTER_KEYS) {
     const value = filters[key].trim();
     if (value) params.set(key, value);
   }
   if (page > 1) params.set('page', String(page));
-  if (destino) params.set('destino', destino);
+  for (const [key, value] of originParams(origin)) params.set(key, value);
   const query = params.toString();
   return query ? `/exercises?${query}` : '/exercises';
 }
@@ -107,7 +126,7 @@ const FILTER_NAME: Record<keyof ExerciseFilters, string> = {
 type FilterOptions = { muscles: string[]; equipment: string[] };
 
 /** Onde o exercício escolhido entra: no treino em andamento ou no treino planejado em montagem. */
-type Target = 'session' | 'draft';
+type Target = CatalogTarget;
 
 /** useSearchParams exige um limite de Suspense para o build estático (Next 16). */
 export default function ExercisesPage() {
@@ -127,10 +146,26 @@ export default function ExercisesPage() {
 function ExercisesCatalog() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const destino = searchParams.get('destino');
-  const wantsSession = destino === 'treino';
+  // Origem do catálogo (rotina, treino ou independente), derivada da URL ATUAL a cada render: o
+  // Next não remonta a página quando só a busca muda (ex.: menu "Catálogo" estando em
+  // `/exercises?destino=rotina`). O override cobre só o instante entre "Começar treino livre" e o
+  // `router.replace` chegar à URL; quando a URL muda, ele é descartado.
+  const searchKey = searchParams.toString();
+  const [originOverride, setOriginOverride] = useState<OriginOverride | null>(null);
+  if (originOverride && originOverride.search !== searchKey) setOriginOverride(null);
+  const origin = useMemo(() => resolveOrigin(searchKey, originOverride), [searchKey, originOverride]);
+  const originKey = JSON.stringify(origin);
+  const wantsSession = origin.kind === 'session';
   const live = useLiveSession();
-  const [targetChoice, setTargetChoice] = useState<Target | null>(null);
+  // Clique duplo: a trava fica num ref (vale já no segundo clique, antes de renderizar de novo);
+  // `navigating` só desabilita os botões visualmente.
+  const clickGuard = useRef(createClickGuard());
+  const [navigating, setNavigating] = useState(false);
+  const [addError, setAddError] = useState('');
+  // Escolha manual do seletor, presa à origem em que foi feita: outra origem começa sem escolha.
+  const [choiceState, setChoiceState] = useState<{ originKey: string; choice: Target } | null>(null);
+  const targetChoice = choiceState?.originKey === originKey ? choiceState.choice : null;
+  const setTargetChoice = (choice: Target) => setChoiceState({ originKey, choice });
   const [filterOptions, setFilterOptions] = useState<FilterOptions>({ muscles: [], equipment: [] });
   // A busca da primeira carga vem da URL; depois a URL acompanha o que foi aplicado.
   const [initial] = useState(() => ({
@@ -156,10 +191,41 @@ function ExercisesCatalog() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const draft = useWorkoutDraft();
-  // Com treino em andamento, o padrão é adicionar nele (a menos que o usuário esteja montando uma rotina).
-  const target: Target = live
-    ? (targetChoice ?? (wantsSession || isDraftEmpty(draft) ? 'session' : 'draft'))
-    : 'draft';
+  // Com treino, vale a escolha manual do seletor; sem escolha, a origem decide. Aberto pelo treino
+  // que já terminou: o destino continua sendo o treino, e a inclusão para em "sem treino" (nada vai
+  // calado para a rotina). Regras em `resolveTarget`.
+  const target: Target = resolveTarget({
+    hasLiveSession: live !== null,
+    origin,
+    choice: targetChoice,
+    draftIsEmpty: isDraftEmpty(draft),
+  });
+
+  // A trava de clique nunca fica presa: vence sozinha, e é solta quando a página é escondida
+  // (Activity do Next) ou volta do cache do navegador pelo botão Voltar.
+  useEffect(() => {
+    if (!navigating) return;
+    const timer = window.setTimeout(() => {
+      clickGuard.current.release();
+      setNavigating(false);
+    }, NAVIGATION_HOLD_MS);
+    return () => window.clearTimeout(timer);
+  }, [navigating]);
+
+  useLayoutEffect(() => {
+    const guard = clickGuard.current;
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      guard.release();
+      setNavigating(false);
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('pageshow', onPageShow);
+      guard.release();
+      setNavigating(false);
+    };
+  }, []);
 
   const loadExercises = useCallback(
     async (targetPage: number, filters: ExerciseFilters) => {
@@ -182,7 +248,7 @@ function ExercisesCatalog() {
           },
         );
         setAppliedFilters(filters);
-        router.replace(catalogUrl(targetPage, filters, destino), { scroll: false });
+        router.replace(catalogUrl(targetPage, filters, origin), { scroll: false });
       } catch (requestError) {
         if (request !== lastRequest.current) return;
         console.error('Erro ao carregar catálogo de exercícios:', requestError);
@@ -194,7 +260,7 @@ function ExercisesCatalog() {
         if (request === lastRequest.current) setLoading(false);
       }
     },
-    [router, destino],
+    [router, origin],
   );
 
   useEffect(() => {
@@ -280,65 +346,100 @@ function ExercisesCatalog() {
    * Treino em andamento: o exercício entra no fim da sessão, já com uma série para preencher.
    * Os exercícios anteriores são preservados; repetir um exercício pede confirmação.
    */
-  function addToSession(exercise: Exercise) {
-    const current = liveStore.getSnapshot();
-    if (!current) return;
-    const ref = { id: exercise.id, name: exercise.name };
-    let result = addCatalogExerciseToSession(current, ref, makeUid);
-    if (result.status === 'duplicate') {
-      const addAgain = window.confirm(
-        `"${exercise.name}" já está no treino em andamento. Adicionar novamente (por exemplo, em outro bloco)?`,
+  function addToSession(exercise: Exercise): AddOutcome {
+    const outcome = addExerciseToSession({
+      getSession: () => liveStore.getSnapshot(),
+      edit: editLive,
+      origin,
+      draftEditingId: () => draftStore.getSnapshot().editingId,
+      ref: { id: exercise.id, name: exercise.name },
+      makeUid,
+      confirmDuplicate: () =>
+        window.confirm(
+          `"${exercise.name}" já está no treino em andamento. Adicionar novamente (por exemplo, em outro bloco)?`,
+        ),
+    });
+    if (outcome.status === 'added') {
+      const total = liveStore.getSnapshot()?.exercises.length ?? 0;
+      setNotice(
+        `"${exercise.name}" adicionado ao treino em andamento. Total: ${total} ` +
+          `${total === 1 ? 'exercício' : 'exercícios'}.`,
       );
-      if (!addAgain) return;
-      result = addCatalogExerciseToSession(liveStore.getSnapshot() ?? current, ref, makeUid, { allowDuplicate: true });
     }
-    const added = result.session;
-    editLive(() => added);
-    setNotice(
-      `"${exercise.name}" adicionado ao treino em andamento. Total: ${added.exercises.length} ` +
-        `${added.exercises.length === 1 ? 'exercício' : 'exercícios'}.`,
-    );
+    return outcome;
   }
 
   function startFreeHere() {
-    beginLiveSession(startEmptySession(makeUid, new Date().toISOString()));
-    setTargetChoice('session');
+    const session = startEmptySession(makeUid, new Date().toISOString());
+    beginLiveSession(session);
+    // Aberto pelo treino, mas a sessão daquele link já não existia: a nova passa a ser a referência
+    // (na URL, para busca, filtros, paginação e retorno usarem a origem atual).
+    const next = originAfterFreeStart(origin, session.localId);
+    if (next !== origin) {
+      setOriginOverride({ search: searchKey, origin: next });
+      router.replace(catalogUrl(pagination.page, appliedFilters, next), { scroll: false });
+    }
+    setChoiceState({ originKey: JSON.stringify(next), choice: 'session' });
     setNotice('Treino livre iniciado. Agora é só tocar em "Adicionar".');
   }
 
-  /**
-   * Insere o exercício direto no rascunho compartilhado do treino (a mesma fonte de
-   * dados do dashboard). Não navega: dá para escolher vários exercícios em sequência.
-   */
-  function chooseExercise(exercise: Exercise) {
-    if (target === 'session') {
-      addToSession(exercise);
-      return;
-    }
-    const ref = { id: exercise.id, name: exercise.name };
-    let result = addCatalogExercise(draftStore.getSnapshot(), ref, makeUid);
-
-    if (result.status === 'duplicate') {
-      const addAgain = window.confirm(
-        `"${exercise.name}" já está na rotina. Adicionar novamente (por exemplo, em outro bloco do treino)?`,
-      );
-      if (!addAgain) return;
-      result = addCatalogExercise(draftStore.getSnapshot(), ref, makeUid, { allowDuplicate: true });
-    }
-
-    if (result.status === 'added') {
-      const added = result.draft;
-      draftStore.update(() => added);
+  /** Rotina (nova ou em edição): o exercício entra no rascunho compartilhado com o dashboard. */
+  function addToDraft(exercise: Exercise): AddOutcome {
+    const outcome = addExerciseToDraft({
+      store: draftStore,
+      origin,
+      liveLocalId: () => liveStore.getSnapshot()?.localId ?? null,
+      ref: { id: exercise.id, name: exercise.name },
+      makeUid,
+      confirmDuplicate: () =>
+        window.confirm(
+          `"${exercise.name}" já está na rotina. Adicionar novamente (por exemplo, em outro bloco do treino)?`,
+        ),
+    });
+    if (outcome.status === 'added') {
+      const total = draftStore.getSnapshot().exercises.length;
       setNotice(
-        `"${exercise.name}" adicionado à rotina. Total no rascunho: ${added.exercises.length}. ` +
+        `"${exercise.name}" adicionado à rotina. Total no rascunho: ${total}. ` +
           'Defina as séries na tela da rotina.',
       );
+    }
+    return outcome;
+  }
+
+  /**
+   * "+ Adicionar". Aberto pela rotina ou pelo treino: inclui e volta direto para lá (destino
+   * EFETIVO, inclusive se trocado no seletor). Aberto pelo menu: inclui e fica no catálogo.
+   * Cancelado, inválido ou com o contexto trocado (inclusive treino de origem já finalizado):
+   * não altera nada, não navega e explica o motivo. Orquestração em `handleAddClick`.
+   */
+  function chooseExercise(exercise: Exercise) {
+    const result = handleAddClick({
+      guard: clickGuard.current,
+      origin,
+      target,
+      add: (effectiveTarget) => {
+        setAddError('');
+        return effectiveTarget === 'session' ? addToSession(exercise) : addToDraft(exercise);
+      },
+      navigate: (path) => {
+        setNavigating(true);
+        router.push(path);
+      },
+    });
+    if (result.status !== 'done') return;
+    const { outcome } = result;
+    if (outcome.status === 'mismatch') {
+      setNotice('');
+      setAddError(contextMessage(outcome.reason));
+    } else if (outcome.status === 'invalid') {
+      setNotice('');
+      setAddError(`Não foi possível adicionar "${exercise.name}". Tente novamente.`);
     }
   }
 
   const activeFilters = FILTER_KEYS.filter((key) => appliedFilters[key].trim() !== '');
   const panelFilterCount = activeFilters.filter((key) => key !== 'q').length;
-  const hereUrl = catalogUrl(pagination.page, appliedFilters, destino);
+  const hereUrl = catalogUrl(pagination.page, appliedFilters, origin);
 
   return (
     <div className={styles.page}>
@@ -510,6 +611,12 @@ function ExercisesCatalog() {
         </div>
       )}
 
+      {addError && (
+        <div className={ui.bannerError} role="alert">
+          {addError}
+        </div>
+      )}
+
       {notice && (
         <div className={ui.bannerSuccess} role="status">
           {notice}
@@ -575,6 +682,7 @@ function ExercisesCatalog() {
                   className={cx(ui.btn, ui.btnPrimary, styles.actionBtn, styles.addBtn)}
                   type="button"
                   aria-label={`Adicionar ${exercise.name} ${target === 'session' ? 'ao treino em andamento' : 'à rotina'}`}
+                  disabled={navigating}
                   onClick={() => chooseExercise(exercise)}
                 >
                   + Adicionar
