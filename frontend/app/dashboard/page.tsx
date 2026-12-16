@@ -22,6 +22,8 @@ import { liveStore, useLiveSession } from '../../lib/use-live-session';
 import { beginLiveSession } from '../../lib/session-sync';
 import { startRoutineSession } from '../../lib/start-routine';
 import { draftStore, makeUid, TOKEN_KEY, useWorkoutDraft } from '../../lib/use-workout-draft';
+import { formatDayMonth, recordSavedConversion, sourceForDraft } from '../../lib/session-to-routine';
+import { routineSourceStores, useRoutineSource } from '../../lib/use-routine-source';
 import {
   SET_TYPE_LABEL,
   referenceSetsFor,
@@ -325,6 +327,9 @@ function DeleteRoutineDialog({
 export default function DashboardPage() {
   const router = useRouter();
   const draft = useWorkoutDraft();
+  // Rascunho montado a partir de um treino livre concluído: aviso de origem e exercícios a revisar.
+  const routineSource = sourceForDraft(useRoutineSource(), draft);
+  const reviewUids = new Set(routineSource?.reviewUids ?? []);
   const live = useLiveSession();
 
   const [workouts, setWorkouts] = useState<Workout[]>([]);
@@ -513,6 +518,8 @@ export default function DashboardPage() {
 
   function discardDraft() {
     draftStore.clear();
+    // Salvo com sucesso ou descartado explicitamente: o aviso de origem não vale mais.
+    routineSourceStores.sources.clear();
     setSetInputs({});
     setSetErrors({});
     setManualName('');
@@ -609,6 +616,7 @@ export default function DashboardPage() {
       }
       // Só descarta o rascunho depois que a API confirmou o salvamento.
       const wasEditing = current.editingId !== null;
+      recordSavedConversion(routineSourceStores, current);
       discardDraft();
       // Salvo: o formulário fecha e a rotina aparece na lista, com o aviso de sucesso acima dela.
       setFormMode('closed');
@@ -649,6 +657,7 @@ export default function DashboardPage() {
     }
     if (current.editingId !== workout.id || isDraftEmpty(current)) {
       draftStore.update(() => draftFromWorkout(workout, makeUid));
+      routineSourceStores.sources.clear(); // rascunho substituído (com confirmação, se havia um)
       setSetInputs({});
       setSetErrors({});
     }
@@ -941,6 +950,19 @@ export default function DashboardPage() {
           )}
 
           <form onSubmit={handleSaveWorkout} className={styles.form}>
+            {routineSource && (
+              <div className={ui.bannerInfo} role="note">
+                <p className={styles.bannerLine}>
+                  Rotina montada a partir do treino “{routineSource.sessionTitle}”
+                  {formatDayMonth(routineSource.sessionStartedAt) && ` de ${formatDayMonth(routineSource.sessionStartedAt)}`}.
+                </p>
+                <p className={styles.bannerLine}>
+                  As cargas e repetições abaixo são as que você FEZ nesse dia, não metas definidas: revise-as antes
+                  de salvar. Aquecimentos e drop sets não foram copiados. O treino continua no histórico como está.
+                </p>
+              </div>
+            )}
+
             <label className={ui.fieldLabel}>
               Nome da rotina
               <input
@@ -1063,7 +1085,11 @@ export default function DashboardPage() {
                     </div>
 
                     {exercise.sets.length === 0 ? (
-                      <p className={styles.warning}>Sem séries. Adicione pelo menos uma abaixo para poder salvar.</p>
+                      <p className={styles.warning}>
+                        {reviewUids.has(exercise.uid)
+                          ? 'Revise: no treino só houve aquecimento ou drop neste exercício. Defina as séries de trabalho abaixo para poder salvar.'
+                          : 'Sem séries. Adicione pelo menos uma abaixo para poder salvar.'}
+                      </p>
                     ) : (
                       exercise.sets.map((set, setIndex) => (
                         <SetRow
